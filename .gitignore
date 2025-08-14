@@ -60,4 +60,17 @@ logs/
 
 # Hugging Face / cache (if used)
 .cache/
-.huggingface/
+.huggingface/archive/
+output/
+__pycache__/
+*.pyc
+*.log
+/.venv/
+venv*/
+.env
+*.db
+*.sqlite
+*.db-wal
+*.db-shm
+*.ipynb_checkpoints
+*.docx

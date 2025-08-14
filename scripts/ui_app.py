@@ -24,7 +24,7 @@ from celery.result import AsyncResult
 # --- Correctly use the project's modules ---
 # from scripts.query_handler import query_rag_pipeline,load_resources
 from scripts import config
-from scripts.tasks import get_rag_answer, reload_models_task, run_pipeline_task
+from scripts.tasks import celery_app, get_rag_answer, reload_models_task, run_pipeline_task
 from scripts.utils.utils import get_logger
 
 logger = get_logger(__name__)
@@ -140,7 +140,7 @@ with st.sidebar:
 
                 # --- Section to Check and Display Task Results ---
     if st.session_state.pipeline_task_id:
-        result = AsyncResult(st.session_state.pipeline_task_id, app=run_pipeline_task)
+        result = AsyncResult(st.session_state.pipeline_task_id, app=celery_app)
         # --- NEW LOGIC TO HANDLE PROGRESS ---
         if result.state == "PROGRESS":
             # Display a progress bar and status text
@@ -233,7 +233,7 @@ if user_prompt := st.chat_input("Ask a question..."):
 
         with st.spinner("Thinking... Your request is being processed. Please wait."):
             while True:
-                result = AsyncResult(task.id, app=get_rag_answer)
+                result = AsyncResult(task.id, app=celery_app)
                 if result.ready():
                     if result.successful():
                         response_data = result.get()

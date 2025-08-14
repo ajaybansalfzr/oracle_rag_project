@@ -2,10 +2,12 @@
 
 # import requests
 # import json
+import concurrent.futures
+import re
 from itertools import groupby
 from operator import itemgetter
 
-import nltk
+from nltk.tokenize import sent_tokenize
 from transformers import AutoTokenizer
 
 # Refactored Imports to use centralized config and utils
@@ -15,55 +17,49 @@ from scripts import config
 from scripts.utils.database_utils import get_db_connection
 
 # from scripts.utils.database_utils import get_db_connection
-from scripts.utils.llm_utils import llama3_call
+from scripts.utils.llm_utils import ensure_llm_up, llama3_call
 from scripts.utils.utils import get_logger
 
-# At the top of the file
-
-
 # Note: get_logger is already imported from utils, which is correct.
-
 
 # Initialize logger for this script
 logger = get_logger(__name__)
 
-
-# Place this after your logger initialization
-# --- Configuration for Parallel Processing ---
-# You can adjust this number based on your Ollama server's capacity and your machine's resources.
-# A good starting point is 4-8 concurrent requests.
 MAX_CONCURRENT_LLM_CALLS = 4
-tokenizer_path = config.MODEL_PATHS[config.PRIMARY_RETRIEVER_MODEL]
 
-# Use a local path if you have downloaded the model
-TOKENIZER_MODEL_PATH = str(config.MODEL_PATHS[config.PRIMARY_RETRIEVER_MODEL])
-tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_MODEL_PATH)
 
-# Initialize tokenizer once and reuse
-try:
-    TOKENIZER = AutoTokenizer.from_pretrained(
-        tokenizer_path, local_files_only=True, model_max_length=8192
-    )  # set this to your Llama 3 context size (or less))
-except Exception as e:
-    logger.critical(f"Could not load the tokenizer model. This is a fatal error. Exception: {e}")
-    raise
+def _load_tokenizer():
+    local_path = config.MODEL_PATHS.get(config.PRIMARY_RETRIEVER_MODEL)
+    try:
+        tok = AutoTokenizer.from_pretrained(local_path, local_files_only=True)
+    except Exception:
+        logger.warning(
+            f"Local tokenizer not found at '{local_path}'. Falling back to '{config.PRIMARY_RETRIEVER_MODEL}'."
+        )
+        tok = AutoTokenizer.from_pretrained(config.PRIMARY_RETRIEVER_MODEL)
+    # Prevent HF “sequence length > max length” warnings during counting only
+    try:
+        tok.model_max_length = int(getattr(config, "FORCE_TOKENIZER_MAX_LEN", 1_000_000))
+    except Exception:
+        pass
+    return tok
 
-# # Download the sentence tokenizer model if you haven't already
-# try:
-#     nltk.data.find('tokenizers/punkt')
-# except nltk.downloader.DownloadError:
-#     # print("Downloading 'punkt' model for sentence tokenization...")
-#     logger.info("Downloading 'punkt' model for sentence tokenization...")
-#     nltk.download('punkt')
 
-# Ensure NLTK data is available
-try:
-    nltk.data.find("tokenizers/punkt")
-except nltk.downloader.DownloadError:
-    logger.info("Downloading 'punkt' model for sentence tokenization...")
-    nltk.download("punkt", quiet=True)
+TOKENIZER = _load_tokenizer()
 
 # --- Core Logic ---
+
+
+def safe_sent_tokenize(text: str) -> list[str]:
+    """
+    Try NLTK's sent_tokenize; fall back to a regex splitter when punkt isn't available.
+    This avoids any network downloads at runtime.
+    """
+    try:
+        return sent_tokenize(text)
+    except LookupError:
+        # Basic splitter that handles ., !, ?, and bullet-like starts.
+        return re.split(r"(?<=[.!?])\s+(?=[A-Z0-9•\-])", text.strip())
 
 
 def generate_summary(text_to_summarize: str, section_header: str) -> str:
@@ -100,141 +96,114 @@ def summarize_section_worker(job_data):
     return generate_summary(full_section_text, section_header)
 
 
+def _hard_wrap_tokens(text: str, max_tokens: int, overlap_tokens: int) -> list[str]:
+    """
+    Split a single very-long sentence by token windows so we never exceed max_tokens.
+    """
+    ids = TOKENIZER.encode(text, add_special_tokens=False)
+    if not ids:
+        return []
+    windows = []
+    start = 0
+    while start < len(ids):
+        end = min(start + max_tokens, len(ids))
+        sub_ids = ids[start:end]
+        windows.append(TOKENIZER.decode(sub_ids))
+        if end >= len(ids):
+            break
+        start = end - overlap_tokens if overlap_tokens > 0 else end
+    return windows
+
+
 def chunk_text(text: str) -> list[str]:
-    """
-    Splits text into token-aware chunks with sentence overlap using config settings.
-    """
     if not text:
         return []
-    sentences = nltk.sent_tokenize(text)
-    chunks = []
-    current_chunk_sentences = []
+
+    sentences = safe_sent_tokenize(text)
+    chunks: list[str] = []
+    current_chunk_sentences: list[str] = []
     current_chunk_tokens = 0
+
+    max_tokens = int(getattr(config, "CHUNK_SIZE_TOKENS", 256))
+    min_tokens = int(getattr(config, "CHUNK_MIN_TOKENS", 32))
+    overlap_sents = max(0, int(getattr(config, "CHUNK_OVERLAP_SENTENCES", 1)))
+    hard_wrap = bool(getattr(config, "LONG_SENTENCE_HARD_WRAP", True))
+    wrap_overlap = int(getattr(config, "LONG_SENTENCE_SPLIT_OVERLAP", 32))
+
     for sentence in sentences:
-        sentence_tokens = len(TOKENIZER.encode(sentence))
-        if current_chunk_tokens + sentence_tokens > config.CHUNK_SIZE_TOKENS and current_chunk_sentences:
+        sentence_ids = TOKENIZER.encode(sentence, add_special_tokens=False)
+        sentence_tokens = len(sentence_ids)
+
+        # Case 1: A single sentence itself is longer than max_tokens
+        if hard_wrap and sentence_tokens > max_tokens:
+            # flush current chunk first (if any)
+            if current_chunk_sentences:
+                chunk_text_content = " ".join(current_chunk_sentences)
+                if current_chunk_tokens >= min_tokens or not chunks:
+                    chunks.append(chunk_text_content)
+                current_chunk_sentences = []
+                current_chunk_tokens = 0
+            # hard-wrap this sentence into windows
+            for win in _hard_wrap_tokens(sentence, max_tokens, wrap_overlap):
+                chunks.append(win)
+            continue
+
+        # Case 2: Adding sentence would overflow; finalize current chunk and start a new one with overlap
+        if current_chunk_tokens + sentence_tokens > max_tokens and current_chunk_sentences:
             chunk_text_content = " ".join(current_chunk_sentences)
-            if current_chunk_tokens >= config.CHUNK_MIN_TOKENS:
+            if current_chunk_tokens >= min_tokens or not chunks:
                 chunks.append(chunk_text_content)
-            # Overlap
-            overlap_sentences = current_chunk_sentences[-config.CHUNK_OVERLAP_SENTENCES :]
-            current_chunk_sentences = overlap_sentences
-            current_chunk_tokens = len(TOKENIZER.encode(" ".join(overlap_sentences)))
+            overlap_sentences = current_chunk_sentences[-overlap_sents:] if overlap_sents else []
+            current_chunk_sentences = overlap_sentences.copy()
+            current_chunk_tokens = len(TOKENIZER.encode(" ".join(overlap_sentences), add_special_tokens=False))
+
+        # Normal path: add sentence
         current_chunk_sentences.append(sentence)
         current_chunk_tokens += sentence_tokens
+
+    # Flush tail (never drop content)
     if current_chunk_sentences:
         final_chunk_text = " ".join(current_chunk_sentences)
-        if len(TOKENIZER.encode(final_chunk_text)) >= config.CHUNK_MIN_TOKENS:
+        final_tokens = len(TOKENIZER.encode(final_chunk_text, add_special_tokens=False))
+        if final_tokens >= min_tokens or not chunks:
             chunks.append(final_chunk_text)
         elif chunks:
             chunks[-1] += " " + final_chunk_text
+
     logger.debug(f"Chunked text into {len(chunks)} chunks.")
     return chunks
 
 
-# def main():
-#     """
-#     Main pipeline that processes documents one-by-one, performs only token-aware chunking,
-#     and saves these chunks directly (NO LLM SUMMARIZATION!).
-#     """
-#     logger.info("--- Starting content processing (Chunking-Only Strategy, No Summarization) ---")
-
-#     conn_outer = get_db_connection()
-#     docs_to_process = conn_outer.execute("""
-#         SELECT doc_id, doc_name FROM documents
-#         WHERE processing_status = 'extracted' AND lifecycle_status = 'active'
-#     """).fetchall()
-#     conn_outer.close()
-
-#     if not docs_to_process:
-#         logger.info("No new documents with status 'extracted' to process.")
-#         return
-
-#     logger.info(f"Found {len(docs_to_process)} document(s) to process individually.")
-
-#     for doc in docs_to_process:
-#         doc_id, doc_name = doc['doc_id'], doc['doc_name']
-#         logger.info(f"--- Processing Document: '{doc_name}' (ID: {doc_id}) ---")
-
-#         try:
-#             with get_db_connection() as conn:
-#                 cursor = conn.cursor()
-
-#                 cursor.execute("""
-#                     SELECT section_id, raw_text, section_header
-#                     FROM sections
-#                     WHERE doc_id = ? AND section_summary IS NULL
-#                     ORDER BY section_header, page_num;
-#                 """, (doc_id,))
-#                 sections_to_process = cursor.fetchall()
-
-#                 if not sections_to_process:
-#                     logger.warning(f"Document '{doc_name}' has no unprocessed sections. Skipping to next.")
-#                     continue
-
-#                 key_func = itemgetter('section_header')
-#                 grouped_logical_sections = groupby(sections_to_process, key=key_func)
-#                 all_chunks_for_doc = []
-
-#                 for section_header, group in grouped_logical_sections:
-#                     section_parts = list(group)
-#                     full_section_text = "\n".join(part['raw_text'] for part in section_parts)
-#                     primary_section_id = section_parts[0]['section_id']
-
-#                     # --- CHUNKING ONLY ---
-#                     chunks = chunk_text(full_section_text)
-#                     if not chunks:
-#                         chunks = [full_section_text]
-
-#                     # Set summary as NULL/empty (since we are not summarizing)
-#                     for chunk_text_content in chunks:
-#                         all_chunks_for_doc.append((
-#                             primary_section_id, doc_id, chunk_text_content, None  # No summary!
-#                         ))
-
-#                 # --- DB Writes ---
-#                 if all_chunks_for_doc:
-#                     cursor.executemany(
-#                         "INSERT INTO chunks (section_id, doc_id, chunk_text, summary) VALUES (?, ?, ?, ?)",
-#                         all_chunks_for_doc
-#                     )
-#                     logger.info(f"Inserted {len(all_chunks_for_doc)} chunks for doc '{doc_name}'.")
-
-#                 cursor.execute(
-#                     "UPDATE documents SET processing_status = 'chunked_and_summarized' WHERE doc_id = ?", (doc_id,)
-#                 )
-#                 logger.info(f"Status updated for '{doc_name}'.")
-
-#         except Exception as e:
-#             logger.error(
-#                 f"Failed to process document '{doc_name}' (ID: {doc_id}). Transaction rolled back. Error: {e}", exc_info=True
-#             )
-#             continue
-#     logger.info("--- All documents have been attempted. Pipeline finished. ---")
-
-
 def main():
     """
-    Main pipeline that processes documents one-by-one, performs only token-aware chunking,
-    and saves these chunks directly (NO LLM SUMMARIZATION!).
+    Process extracted sections per document with idempotent selection, optional summaries,
+    and batched DB writes. Summarization is controlled by config flags.
     """
-    logger.info("--- Starting content processing (Chunking-Only Strategy, No Summarization) ---")
+    logger.info("--- Starting content processing (Process & Summarize – Part 2) ---")
 
-    conn_outer = get_db_connection()
-    docs_to_process = conn_outer.execute(
-        """
-        SELECT doc_id, doc_name FROM documents 
-        WHERE processing_status = 'extracted' AND lifecycle_status = 'active'
-    """
-    ).fetchall()
-    conn_outer.close()
+    # 1) Discover work: active, extracted docs
+    with get_db_connection() as conn_outer:
+        docs_to_process = conn_outer.execute(
+            """
+            SELECT doc_id, doc_name
+            FROM documents
+            WHERE processing_status = 'extracted' AND lifecycle_status = 'active'
+            """
+        ).fetchall()
+
+    if getattr(config, "LLM_HEALTHCHECK_ON_START", True):
+        try:
+            ensure_llm_up()
+        except RuntimeError as e:
+            logger.error(str(e))
+            return  # stop early with a friendly log
 
     if not docs_to_process:
         logger.info("No new documents with status 'extracted' to process.")
         return
+    logger.info(f"Found {len(docs_to_process)} document(s) to process.")
 
-    logger.info(f"Found {len(docs_to_process)} document(s) to process individually.")
-
+    # 2) Per-document atomic transaction
     for doc in docs_to_process:
         doc_id, doc_name = doc["doc_id"], doc["doc_name"]
         logger.info(f"--- Processing Document: '{doc_name}' (ID: {doc_id}) ---")
@@ -243,59 +212,92 @@ def main():
             with get_db_connection() as conn:
                 cursor = conn.cursor()
 
-                cursor.execute(
+                # Idempotent section selection based on config.PROCESS_SECTION_SELECTOR
+                selector = getattr(config, "PROCESS_SECTION_SELECTOR", "no_chunks")
+                if selector == "no_section_summary":
+                    sections_sql = """
+                        SELECT section_id, raw_text, section_header
+                        FROM sections
+                        WHERE doc_id = ? AND section_summary IS NULL
+                        ORDER BY section_header, page_num
                     """
-                    SELECT section_id, raw_text, section_header
-                    FROM sections
-                    WHERE doc_id = ? AND section_summary IS NULL
-                    ORDER BY section_header, page_num;
-                """,
-                    (doc_id,),
-                )
-                sections_to_process = cursor.fetchall()
+                    params = (doc_id,)
+                else:
+                    # Default: process sections that have no chunks yet
+                    sections_sql = """
+                        SELECT s.section_id, s.raw_text, s.section_header
+                        FROM sections s
+                        WHERE s.doc_id = ?
+                          AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.section_id = s.section_id)
+                        ORDER BY s.section_header, s.page_num
+                    """
+                    params = (doc_id,)
 
+                sections_to_process = cursor.execute(sections_sql, params).fetchall()
                 if not sections_to_process:
-                    logger.warning(f"Document '{doc_name}' has no unprocessed sections. Skipping to next.")
+                    logger.info(f"No unprocessed sections for '{doc_name}'. Skipping.")
                     continue
 
                 key_func = itemgetter("section_header")
                 grouped_logical_sections = groupby(sections_to_process, key=key_func)
-                all_chunks_for_doc = []
+
+                all_chunks_for_doc: list[tuple] = []
+                sections_to_update: list[tuple] = []
+
+                summarize_sections = bool(getattr(config, "SUMMARIZE_SECTIONS", False))
+                summarize_chunks = bool(getattr(config, "SUMMARIZE_CHUNKS", False))
+                max_workers = int(getattr(config, "MAX_CONCURRENT_LLM_CALLS", 4))
 
                 for section_header, group in grouped_logical_sections:
                     section_parts = list(group)
-                    full_section_text = "\n".join(part["raw_text"] for part in section_parts)
+                    full_section_text = "\n".join(part["raw_text"] for part in section_parts).strip()
+                    if not full_section_text:
+                        continue
+
                     primary_section_id = section_parts[0]["section_id"]
 
-                    # --- CHUNKING ONLY ---
-                    chunks = chunk_text(full_section_text)
-                    if not chunks:
-                        chunks = [full_section_text]
+                    # Optional Tier-2: Section summary (same summary applied to each part)
+                    section_summary = ""
+                    if summarize_sections:
+                        section_summary = generate_summary(full_section_text, section_header)
+                        sections_to_update.extend((section_summary, part["section_id"]) for part in section_parts)
 
-                    # Set summary as NULL/empty (since we are not summarizing)
-                    for chunk_text_content in chunks:
-                        all_chunks_for_doc.append(
-                            (
-                                primary_section_id,
-                                doc_id,
-                                chunk_text_content,
-                                None,  # No summary!
-                            )
-                        )
+                    # Tier-1: Chunking
+                    chunks = chunk_text(full_section_text) or [full_section_text]
 
-                # --- DB Writes ---
+                    # Optional per-chunk summarization in parallel
+                    if summarize_chunks:
+                        jobs = [(chunk, section_header) for chunk in chunks]
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                            chunk_summaries = list(ex.map(summarize_section_worker, jobs))
+                    else:
+                        chunk_summaries = [None] * len(chunks)
+
+                    # Stage chunk rows
+                    for chunk_text_content, chunk_summary in zip(chunks, chunk_summaries):
+                        all_chunks_for_doc.append((primary_section_id, doc_id, chunk_text_content, chunk_summary))
+
+                # Batch writes
                 if all_chunks_for_doc:
                     cursor.executemany(
                         "INSERT INTO chunks (section_id, doc_id, chunk_text, summary) VALUES (?, ?, ?, ?)",
                         all_chunks_for_doc,
                     )
-                    logger.info(f"Inserted {len(all_chunks_for_doc)} chunks for doc '{doc_name}'.")
+                    logger.info(f"Inserted {len(all_chunks_for_doc)} chunks for '{doc_name}'.")
 
+                if sections_to_update:
+                    cursor.executemany(
+                        "UPDATE sections SET section_summary = ? WHERE section_id = ?",
+                        sections_to_update,
+                    )
+                    logger.info(f"Updated {len(sections_to_update)} section rows with summaries for '{doc_name}'.")
+
+                # Mark document stage as complete
                 cursor.execute(
                     "UPDATE documents SET processing_status = 'chunked_and_summarized' WHERE doc_id = ?",
                     (doc_id,),
                 )
-                logger.info(f"Status updated for '{doc_name}'.")
+                logger.info(f"Status updated for '{doc_name}' -> chunked_and_summarized.")
 
         except Exception as e:
             logger.error(
@@ -303,11 +305,12 @@ def main():
                 exc_info=True,
             )
             continue
+
     logger.info("--- All documents have been attempted. Pipeline finished. ---")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
 
 
 # if __name__ == "__main__":
@@ -1055,3 +1058,291 @@ if __name__ == "__main__":
 #         logger.error(f"An unexpected error occurred. Transaction will be rolled back. Error: {e}", exc_info=True)
 
 #     logger.info("--- Content processing and summarization pipeline finished ---")
+
+
+# def main():
+#     """
+#     Main pipeline that processes documents one-by-one, performs only token-aware chunking,
+#     and saves these chunks directly (NO LLM SUMMARIZATION!).
+#     """
+#     logger.info("--- Starting content processing (Chunking-Only Strategy, No Summarization) ---")
+
+#     conn_outer = get_db_connection()
+#     docs_to_process = conn_outer.execute("""
+#         SELECT doc_id, doc_name FROM documents
+#         WHERE processing_status = 'extracted' AND lifecycle_status = 'active'
+#     """).fetchall()
+#     conn_outer.close()
+
+#     if not docs_to_process:
+#         logger.info("No new documents with status 'extracted' to process.")
+#         return
+
+#     logger.info(f"Found {len(docs_to_process)} document(s) to process individually.")
+
+#     for doc in docs_to_process:
+#         doc_id, doc_name = doc['doc_id'], doc['doc_name']
+#         logger.info(f"--- Processing Document: '{doc_name}' (ID: {doc_id}) ---")
+
+#         try:
+#             with get_db_connection() as conn:
+#                 cursor = conn.cursor()
+
+#                 cursor.execute("""
+#                     SELECT section_id, raw_text, section_header
+#                     FROM sections
+#                     WHERE doc_id = ? AND section_summary IS NULL
+#                     ORDER BY section_header, page_num;
+#                 """, (doc_id,))
+#                 sections_to_process = cursor.fetchall()
+
+#                 if not sections_to_process:
+#                     logger.warning(f"Document '{doc_name}' has no unprocessed sections. Skipping to next.")
+#                     continue
+
+#                 key_func = itemgetter('section_header')
+#                 grouped_logical_sections = groupby(sections_to_process, key=key_func)
+#                 all_chunks_for_doc = []
+
+#                 for section_header, group in grouped_logical_sections:
+#                     section_parts = list(group)
+#                     full_section_text = "\n".join(part['raw_text'] for part in section_parts)
+#                     primary_section_id = section_parts[0]['section_id']
+
+#                     # --- CHUNKING ONLY ---
+#                     chunks = chunk_text(full_section_text)
+#                     if not chunks:
+#                         chunks = [full_section_text]
+
+#                     # Set summary as NULL/empty (since we are not summarizing)
+#                     for chunk_text_content in chunks:
+#                         all_chunks_for_doc.append((
+#                             primary_section_id, doc_id, chunk_text_content, None  # No summary!
+#                         ))
+
+#                 # --- DB Writes ---
+#                 if all_chunks_for_doc:
+#                     cursor.executemany(
+#                         "INSERT INTO chunks (section_id, doc_id, chunk_text, summary) VALUES (?, ?, ?, ?)",
+#                         all_chunks_for_doc
+#                     )
+#                     logger.info(f"Inserted {len(all_chunks_for_doc)} chunks for doc '{doc_name}'.")
+
+#                 cursor.execute(
+#                     "UPDATE documents SET processing_status = 'chunked_and_summarized' WHERE doc_id = ?", (doc_id,)
+#                 )
+#                 logger.info(f"Status updated for '{doc_name}'.")
+
+#         except Exception as e:
+#             logger.error(
+#                 f"Failed to process document '{doc_name}' (ID: {doc_id}). Transaction rolled back. Error: {e}", exc_info=True
+#             )
+#             continue
+#     logger.info("--- All documents have been attempted. Pipeline finished. ---")
+
+# if __name__ == "__main__":
+#     main()
+
+
+# def chunk_text(text: str) -> list[str]:
+#     """
+#     Splits text into token-aware chunks with sentence overlap using config settings.
+#     """
+#     if not text:
+#         return []
+#     sentences =  safe_sent_tokenize(text) #nltk.sent_tokenize(text)
+#     chunks = []
+#     current_chunk_sentences = []
+#     current_chunk_tokens = 0
+#     for sentence in sentences:
+#         sentence_tokens = len(TOKENIZER.encode(sentence))
+#         if current_chunk_tokens + sentence_tokens > config.CHUNK_SIZE_TOKENS and current_chunk_sentences:
+#             chunk_text_content = " ".join(current_chunk_sentences)
+#             if current_chunk_tokens >= config.CHUNK_MIN_TOKENS:
+#                 chunks.append(chunk_text_content)
+#             # Overlap
+#             overlap_sentences = current_chunk_sentences[-config.CHUNK_OVERLAP_SENTENCES :]
+#             current_chunk_sentences = overlap_sentences
+#             current_chunk_tokens = len(TOKENIZER.encode(" ".join(overlap_sentences)))
+#         current_chunk_sentences.append(sentence)
+#         current_chunk_tokens += sentence_tokens
+#     if current_chunk_sentences:
+#         final_chunk_text = " ".join(current_chunk_sentences)
+#         if len(TOKENIZER.encode(final_chunk_text)) >= config.CHUNK_MIN_TOKENS:
+#             chunks.append(final_chunk_text)
+#         elif chunks:
+#             chunks[-1] += " " + final_chunk_text
+#     logger.debug(f"Chunked text into {len(chunks)} chunks.")
+#     return chunks
+# # Download the sentence tokenizer model if you haven't already
+# try:
+#     nltk.data.find('tokenizers/punkt')
+# except nltk.downloader.DownloadError:
+#     # print("Downloading 'punkt' model for sentence tokenization...")
+#     logger.info("Downloading 'punkt' model for sentence tokenization...")
+#     nltk.download('punkt')
+
+# # Ensure NLTK data is available
+# try:
+#     nltk.data.find("tokenizers/punkt")
+# except nltk.downloader.DownloadError:
+#     logger.info("Downloading 'punkt' model for sentence tokenization...")
+#     nltk.download("punkt", quiet=True)
+# Place this after your logger initialization
+# --- Configuration for Parallel Processing ---
+# You can adjust this number based on your Ollama server's capacity and your machine's resources.
+# A good starting point is 4-8 concurrent requests.
+# tokenizer_path = config.MODEL_PATHS[config.PRIMARY_RETRIEVER_MODEL]
+
+# # Use a local path if you have downloaded the model
+# TOKENIZER_MODEL_PATH = str(config.MODEL_PATHS[config.PRIMARY_RETRIEVER_MODEL])
+# tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_MODEL_PATH)
+
+# # Initialize tokenizer once and reuse
+# try:
+#     TOKENIZER = AutoTokenizer.from_pretrained(
+#         tokenizer_path, local_files_only=True, model_max_length=8192
+#     )  # set this to your Llama 3 context size (or less))
+# except Exception as e:
+#     logger.critical(f"Could not load the tokenizer model. This is a fatal error. Exception: {e}")
+#     raise
+
+# def main():
+#     """
+#     Main pipeline that processes documents one-by-one, performs only token-aware chunking,
+#     and saves these chunks directly (NO LLM SUMMARIZATION!).
+#     """
+#     logger.info("--- Starting content processing (Chunking-Only Strategy, No Summarization) ---")
+
+#     conn_outer = get_db_connection()
+#     docs_to_process = conn_outer.execute(
+#         """
+#         SELECT doc_id, doc_name FROM documents
+#         WHERE processing_status = 'extracted' AND lifecycle_status = 'active'
+#     """
+#     ).fetchall()
+#     conn_outer.close()
+
+#     if not docs_to_process:
+#         logger.info("No new documents with status 'extracted' to process.")
+#         return
+
+#     logger.info(f"Found {len(docs_to_process)} document(s) to process individually.")
+
+#     for doc in docs_to_process:
+#         doc_id, doc_name = doc["doc_id"], doc["doc_name"]
+#         logger.info(f"--- Processing Document: '{doc_name}' (ID: {doc_id}) ---")
+
+#         try:
+#             with get_db_connection() as conn:
+#                 cursor = conn.cursor()
+
+#                 cursor.execute(
+#                     """
+#                     SELECT section_id, raw_text, section_header
+#                     FROM sections
+#                     WHERE doc_id = ? AND section_summary IS NULL
+#                     ORDER BY section_header, page_num;
+#                 """,
+#                     (doc_id,),
+#                 )
+#                 sections_to_process = cursor.fetchall()
+
+#                 if not sections_to_process:
+#                     logger.warning(f"Document '{doc_name}' has no unprocessed sections. Skipping to next.")
+#                     continue
+
+#                 key_func = itemgetter("section_header")
+#                 grouped_logical_sections = groupby(sections_to_process, key=key_func)
+#                 all_chunks_for_doc = []
+
+#                 for section_header, group in grouped_logical_sections:
+#                     section_parts = list(group)
+#                     full_section_text = "\n".join(part["raw_text"] for part in section_parts)
+#                     primary_section_id = section_parts[0]["section_id"]
+
+#                     # --- CHUNKING ONLY ---
+#                     chunks = chunk_text(full_section_text)
+#                     if not chunks:
+#                         chunks = [full_section_text]
+
+#                     # Set summary as NULL/empty (since we are not summarizing)
+#                     for chunk_text_content in chunks:
+#                         all_chunks_for_doc.append(
+#                             (
+#                                 primary_section_id,
+#                                 doc_id,
+#                                 chunk_text_content,
+#                                 None,  # No summary!
+#                             )
+#                         )
+
+#                 # --- DB Writes ---
+#                 if all_chunks_for_doc:
+#                     cursor.executemany(
+#                         "INSERT INTO chunks (section_id, doc_id, chunk_text, summary) VALUES (?, ?, ?, ?)",
+#                         all_chunks_for_doc,
+#                     )
+#                     logger.info(f"Inserted {len(all_chunks_for_doc)} chunks for doc '{doc_name}'.")
+
+#                 cursor.execute(
+#                     "UPDATE documents SET processing_status = 'chunked_and_summarized' WHERE doc_id = ?",
+#                     (doc_id,),
+#                 )
+#                 logger.info(f"Status updated for '{doc_name}'.")
+
+#         except Exception as e:
+#             logger.error(
+#                 f"Failed to process document '{doc_name}' (ID: {doc_id}). Transaction rolled back. Error: {e}",
+#                 exc_info=True,
+#             )
+#             continue
+#     logger.info("--- All documents have been attempted. Pipeline finished. ---")
+
+# def chunk_text(text: str) -> list[str]:
+#     """
+#     Splits text into token-aware chunks with sentence overlap using config settings.
+#     """
+#     if not text:
+#         return []
+#     sentences = safe_sent_tokenize(text)
+#     chunks: list[str] = []
+#     current_chunk_sentences: list[str] = []
+#     current_chunk_tokens = 0
+
+#     for sentence in sentences:
+#         sentence_tokens = len(TOKENIZER.encode(sentence, add_special_tokens=False))
+#         if current_chunk_tokens + sentence_tokens > config.CHUNK_SIZE_TOKENS and current_chunk_sentences:
+#             chunk_text_content = " ".join(current_chunk_sentences)
+#             if current_chunk_tokens >= config.CHUNK_MIN_TOKENS:
+#                 chunks.append(chunk_text_content)
+#             # Overlap
+#             overlap = max(0, int(config.CHUNK_OVERLAP_SENTENCES))
+#             overlap_sentences = current_chunk_sentences[-overlap:] if overlap else []
+#             current_chunk_sentences = overlap_sentences.copy()
+#             current_chunk_tokens = len(TOKENIZER.encode(" ".join(overlap_sentences), add_special_tokens=False))
+
+#         current_chunk_sentences.append(sentence)
+#         current_chunk_tokens += sentence_tokens
+
+#     if current_chunk_sentences:
+#         final_chunk_text = " ".join(current_chunk_sentences)
+#         if len(TOKENIZER.encode(final_chunk_text, add_special_tokens=False)) >= config.CHUNK_MIN_TOKENS:
+#             chunks.append(final_chunk_text)
+#         elif chunks:
+#             chunks[-1] += " " + final_chunk_text
+
+#     logger.debug(f"Chunked text into {len(chunks)} chunks.")
+#     return chunks
+
+# def _load_tokenizer():
+#     """
+#     Try local cache first (offline), then fall back to remote model name.
+#     Keeps behavior consistent across Windows + venv.
+#     """
+#     local_path = config.MODEL_PATHS.get(config.PRIMARY_RETRIEVER_MODEL)
+#     try:
+#         return AutoTokenizer.from_pretrained(local_path, local_files_only=True)
+#     except Exception as e:
+#         logger.warning(f"Local tokenizer not found at '{local_path}'. Falling back to '{config.PRIMARY_RETRIEVER_MODEL}'.")
+#         return AutoTokenizer.from_pretrained(config.PRIMARY_RETRIEVER_MODEL)
